@@ -155,15 +155,30 @@ BEGIN {
             exit 1
         }
 
-        # 2. Get-EXOMailbox throwing here is the MSAL assembly clash (or a broken EXO
-        #    session), not a tenant misconfiguration.
+        # Remaining checks all run before any exit so a single run reports the full
+        # picture instead of one fault per run. Each failure is classified: assembly
+        # clash (module packaging), unauthorized (service principal permissions or
+        # directory role, a tenant-side fix), or other.
+        $exoCheckFailures = 0
+
+        # 2. Get-EXOMailbox exercises the recipient REST endpoint. An assembly load
+        #    failure is the MSAL clash; an HTTP 401/403 is app-only RBAC (the session
+        #    can be valid for policy cmdlets while recipient cmdlets are refused).
         try {
             $null = Get-EXOMailbox -ResultSize 1 -ErrorAction Stop
-            Write-Host '✔️ EXO session check passed (Get-EXOMailbox).'
+            Write-Host '✔️ EXO recipient check passed (Get-EXOMailbox).'
         } catch {
-            Write-Host "::error title=EXO-MSAL-ASSEMBLY-CLASH::Get-EXOMailbox failed after Connect-ExchangeOnline. This is a Microsoft.Identity.Client assembly conflict or broken EXO session, not a control gap. $($_.Exception.Message)"
-            Write-MsalDiagnostic
-            exit 1
+            $exoCheckFailures++
+            # Strip non-printable characters; some EXO REST errors embed binary garbage.
+            $checkError = ($_.Exception.Message -replace '[^\x20-\x7e]', '').Trim()
+            if ($checkError.Length -gt 300) { $checkError = $checkError.Substring(0, 300) + '...' }
+            if ($checkError -match 'Could not load file or assembly') {
+                Write-Host "::error title=EXO-MSAL-ASSEMBLY-CLASH::Get-EXOMailbox failed loading an assembly. This is a module/assembly version conflict, not a control gap. $checkError"
+            } elseif ($checkError -match 'HttpStatusCode=40[13]|not allowed to call|Unauthorized') {
+                Write-Host "::error title=EXO-MAILBOX-UNAUTHORIZED::Get-EXOMailbox was refused by the Exchange REST service. The app-only session lacks rights for recipient cmdlets - check the service principal's Exchange Online app permissions and its directory role assignment. This is a tenant-side fix, not a module or pipeline problem. $checkError"
+            } else {
+                Write-Host "::error title=EXO-SESSION-CHECK-FAILED::Get-EXOMailbox failed after Connect-ExchangeOnline. $checkError"
+            }
         }
 
         # 3. Get-AtpPolicyForO365 not resolving means the MDO cmdlets never entered the
@@ -172,21 +187,26 @@ BEGIN {
         #    policy collections behind exactly this Get-Command check and degrades
         #    silently, which then fails all ORCA tests with blank results.
         if (-not (Get-Command Get-AtpPolicyForO365 -ErrorAction SilentlyContinue)) {
+            $exoCheckFailures++
             Write-Host '::error title=EXO-MDO-CMDLETS-MISSING::Get-AtpPolicyForO365 did not resolve in this session. The ORCA/MDO policy collection would silently degrade and every ORCA test would fail with a blank result. Check the service principal''s Exchange Online app permissions and directory role assignment.'
-            Write-MsalDiagnostic
-            exit 1
+        } else {
+            # 4. Resolving but returning nothing is unusual but not necessarily fatal.
+            try {
+                $atpPolicy = Get-AtpPolicyForO365 -ErrorAction Stop
+                if ($null -eq $atpPolicy) {
+                    Write-Host '::warning title=EXO-ATP-POLICY-EMPTY::Get-AtpPolicyForO365 resolved but returned no policy. MDO-dependent tests may report incomplete data.'
+                } else {
+                    Write-Host '✔️ MDO session check passed (Get-AtpPolicyForO365 returned data).'
+                }
+            } catch {
+                Write-Host "::warning title=EXO-ATP-POLICY-ERROR::Get-AtpPolicyForO365 resolved but threw: $($_.Exception.Message)"
+            }
         }
 
-        # 4. Resolving but returning nothing is unusual but not necessarily fatal.
-        try {
-            $atpPolicy = Get-AtpPolicyForO365 -ErrorAction Stop
-            if ($null -eq $atpPolicy) {
-                Write-Host '::warning title=EXO-ATP-POLICY-EMPTY::Get-AtpPolicyForO365 resolved but returned no policy. MDO-dependent tests may report incomplete data.'
-            } else {
-                Write-Host '✔️ MDO session check passed (Get-AtpPolicyForO365 returned data).'
-            }
-        } catch {
-            Write-Host "::warning title=EXO-ATP-POLICY-ERROR::Get-AtpPolicyForO365 resolved but threw: $($_.Exception.Message)"
+        if ($exoCheckFailures -gt 0) {
+            Write-MsalDiagnostic
+            Write-Host "❌ $exoCheckFailures EXO session check(s) failed; not running tests against a degraded session."
+            exit 1
         }
     }
 
