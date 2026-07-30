@@ -70,24 +70,6 @@
 BEGIN {
     Write-Host "🔥 Maester Github Action 🔥 requested module: $MaesterVersion"
 
-    # Preload a compatible Microsoft.Identity.Client (MSAL) assembly set before any
-    # module is imported. Maester's manifest lists Microsoft.Graph.Authentication as a
-    # required module, so Graph assemblies enter the session at Import-Module Maester
-    # below. .NET's first-loaded-wins assembly binding then means a later
-    # ExchangeOnlineManagement import can bind to an incompatible MSAL and break EXO
-    # cmdlets ("Get-EXOMailbox: Could not load file or assembly 'Microsoft.Identity.Client'").
-    # DLLPickle preloads a version-sorted compatible set so import order stops mattering.
-    # Non-fatal on failure: Exchange is also connected before Graph in PROCESS, and the
-    # Get-EXOMailbox session check there fails the run if a clash actually occurs.
-    try {
-        Install-Module DLLPickle -Scope CurrentUser -RequiredVersion 2.3.0 -Force -ErrorAction Stop
-        Import-Module DLLPickle -ErrorAction Stop
-        Import-DPLibrary
-        Write-Host "🥒 DLLPickle 2.3.0: MSAL assembly set preloaded."
-    } catch {
-        Write-Host "::warning title=DLLPICKLE-PRELOAD-FAILED::Could not preload MSAL assemblies via DLLPickle 2.3.0; relying on Exchange-before-Graph connect order. $($_.Exception.Message)"
-    }
-
     # Emit module/assembly diagnostics so a future MSAL clash is identifiable from the
     # log alone: installed module versions, the MSAL DLL each module packages, and the
     # MSAL assembly actually loaded into this session.
@@ -112,6 +94,99 @@ BEGIN {
             }
         } else {
             Write-Host '   loaded Microsoft.Identity.Client assembly: none loaded yet'
+        }
+    }
+
+    # Exchange Online is installed, imported AND connected before Maester (and
+    # therefore Microsoft.Graph.Authentication, a Maester required module) enters the
+    # session. .NET's first-loaded-wins assembly binding makes Graph-before-Exchange
+    # the documented failing direction: EXO cmdlets break with "Could not load file or
+    # assembly 'Microsoft.Identity.Client'", Maester's ORCA collection silently
+    # degrades, and all ORCA tests fail with blank results. Connecting here, before
+    # any Graph assembly loads, guarantees EXO's own assembly set wins.
+    # (A DLLPickle preload was tried first and reverted: its bundled
+    # System.IdentityModel.Tokens.Jwt conflicted with the copy ExchangeOnlineManagement
+    # 3.10.1 loads during Connect-ExchangeOnline.)
+    if ($IncludeExchange) {
+        # Dot-source the token helper early; it is normally loaded further down in BEGIN.
+        $scriptPath = Split-Path -Parent $MyInvocation.MyCommand.Path
+        if (-not (Get-Command Get-MtAccessTokenUsingCli -ErrorAction SilentlyContinue)) {
+            $accessTokenScript = Join-Path -Path $scriptPath -ChildPath 'Get-MtAccessTokenUsingCli.ps1'
+            if (Test-Path $accessTokenScript) {
+                . $accessTokenScript
+            } else {
+                Write-Error "❌ Access token script not found: $accessTokenScript"
+                exit 1
+            }
+        }
+
+        if ([string]::IsNullOrWhiteSpace($ExchangeModuleVersion)) {
+            Install-Module ExchangeOnlineManagement -Scope CurrentUser -Force
+            Import-Module ExchangeOnlineManagement
+        } else {
+            try {
+                Install-Module ExchangeOnlineManagement -Scope CurrentUser -RequiredVersion $ExchangeModuleVersion -Force -ErrorAction Stop
+                Import-Module ExchangeOnlineManagement -RequiredVersion $ExchangeModuleVersion -ErrorAction Stop
+            } catch {
+                Write-Error "❌ Failed to install ExchangeOnlineManagement version $ExchangeModuleVersion. Please check the version number."
+                Write-Host "::error title=EXO-MODULE-INSTALL-FAILED::Failed to install ExchangeOnlineManagement version $ExchangeModuleVersion. $($_.Exception.Message)"
+                exit 1
+            }
+        }
+
+        # Named session checks. Each failure mode gets a distinct error title so the
+        # workflow log names the actual fault instead of surfacing it later as dozens
+        # of blank ORCA test failures.
+
+        # 1. Connect-ExchangeOnline is where EXO's bundled assemblies actually load;
+        #    an assembly load failure here is a packaging/version conflict, not a
+        #    tenant or credential problem.
+        try {
+            $outlookToken = Get-MtAccessTokenUsingCli -ResourceUrl 'https://outlook.office365.com'
+            Connect-ExchangeOnline -AccessToken $outlookToken -AppId $ClientId -Organization $TenantId -ShowBanner:$false -ErrorAction Stop
+            Write-Host "✔️ Exchange Online connected."
+        } catch {
+            if ($_.Exception.Message -match 'Could not load file or assembly') {
+                Write-Host "::error title=EXO-CONNECT-ASSEMBLY-CLASH::Connect-ExchangeOnline failed loading an assembly. This is a module/assembly version conflict, not a control gap or credential problem. $($_.Exception.Message)"
+            } else {
+                Write-Host "::error title=EXO-CONNECT-FAILED::Connect-ExchangeOnline failed. $($_.Exception.Message)"
+            }
+            Write-MsalDiagnostic
+            exit 1
+        }
+
+        # 2. Get-EXOMailbox throwing here is the MSAL assembly clash (or a broken EXO
+        #    session), not a tenant misconfiguration.
+        try {
+            $null = Get-EXOMailbox -ResultSize 1 -ErrorAction Stop
+            Write-Host '✔️ EXO session check passed (Get-EXOMailbox).'
+        } catch {
+            Write-Host "::error title=EXO-MSAL-ASSEMBLY-CLASH::Get-EXOMailbox failed after Connect-ExchangeOnline. This is a Microsoft.Identity.Client assembly conflict or broken EXO session, not a control gap. $($_.Exception.Message)"
+            Write-MsalDiagnostic
+            exit 1
+        }
+
+        # 3. Get-AtpPolicyForO365 not resolving means the MDO cmdlets never entered the
+        #    session (app permissions or directory role assignment on the service
+        #    principal, not a module problem). Maester's ORCA collection gates six
+        #    policy collections behind exactly this Get-Command check and degrades
+        #    silently, which then fails all ORCA tests with blank results.
+        if (-not (Get-Command Get-AtpPolicyForO365 -ErrorAction SilentlyContinue)) {
+            Write-Host '::error title=EXO-MDO-CMDLETS-MISSING::Get-AtpPolicyForO365 did not resolve in this session. The ORCA/MDO policy collection would silently degrade and every ORCA test would fail with a blank result. Check the service principal''s Exchange Online app permissions and directory role assignment.'
+            Write-MsalDiagnostic
+            exit 1
+        }
+
+        # 4. Resolving but returning nothing is unusual but not necessarily fatal.
+        try {
+            $atpPolicy = Get-AtpPolicyForO365 -ErrorAction Stop
+            if ($null -eq $atpPolicy) {
+                Write-Host '::warning title=EXO-ATP-POLICY-EMPTY::Get-AtpPolicyForO365 resolved but returned no policy. MDO-dependent tests may report incomplete data.'
+            } else {
+                Write-Host '✔️ MDO session check passed (Get-AtpPolicyForO365 returned data).'
+            }
+        } catch {
+            Write-Host "::warning title=EXO-ATP-POLICY-ERROR::Get-AtpPolicyForO365 resolved but threw: $($_.Exception.Message)"
         }
     }
 
@@ -192,67 +267,9 @@ BEGIN {
     }
 }
 PROCESS {
-    # Exchange Online is installed, imported and connected BEFORE Graph. Loading Graph
-    # first is the documented failing direction for the Microsoft.Identity.Client
-    # assembly clash that breaks EXO cmdlets. (The DLLPickle preload in BEGIN already
-    # makes load order irrelevant when it succeeds; this order is defence in depth.)
-    if ($IncludeExchange) {
-        if ([string]::IsNullOrWhiteSpace($ExchangeModuleVersion)) {
-            Install-Module ExchangeOnlineManagement -Scope CurrentUser -Force
-            Import-Module ExchangeOnlineManagement
-        } else {
-            try {
-                Install-Module ExchangeOnlineManagement -Scope CurrentUser -RequiredVersion $ExchangeModuleVersion -Force -ErrorAction Stop
-                Import-Module ExchangeOnlineManagement -RequiredVersion $ExchangeModuleVersion -ErrorAction Stop
-            } catch {
-                Write-Error "❌ Failed to install ExchangeOnlineManagement version $ExchangeModuleVersion. Please check the version number."
-                Write-Host "::error title=EXO-MODULE-INSTALL-FAILED::Failed to install ExchangeOnlineManagement version $ExchangeModuleVersion. $($_.Exception.Message)"
-                exit 1
-            }
-        }
-
-        $outlookToken = Get-MtAccessTokenUsingCli -ResourceUrl 'https://outlook.office365.com'
-        Connect-ExchangeOnline -AccessToken $outlookToken -AppId $ClientId -Organization $TenantId -ShowBanner:$false
-        Write-Host "✔️ Exchange Online connected."
-
-        # Named session checks. Each failure mode gets a distinct error title so the
-        # workflow log names the actual fault instead of surfacing it later as dozens
-        # of blank ORCA test failures.
-
-        # 1. Get-EXOMailbox throwing here is the MSAL assembly clash (or a broken EXO
-        #    session), not a tenant misconfiguration.
-        try {
-            $null = Get-EXOMailbox -ResultSize 1 -ErrorAction Stop
-            Write-Host '✔️ EXO session check passed (Get-EXOMailbox).'
-        } catch {
-            Write-Host "::error title=EXO-MSAL-ASSEMBLY-CLASH::Get-EXOMailbox failed after Connect-ExchangeOnline. This is a Microsoft.Identity.Client assembly conflict or broken EXO session, not a control gap. $($_.Exception.Message)"
-            Write-MsalDiagnostic
-            exit 1
-        }
-
-        # 2. Get-AtpPolicyForO365 not resolving means the MDO cmdlets never entered the
-        #    session (app permissions or directory role assignment on the service
-        #    principal, not a module problem). Maester's ORCA collection gates six
-        #    policy collections behind exactly this Get-Command check and degrades
-        #    silently, which then fails all ORCA tests with blank results.
-        if (-not (Get-Command Get-AtpPolicyForO365 -ErrorAction SilentlyContinue)) {
-            Write-Host '::error title=EXO-MDO-CMDLETS-MISSING::Get-AtpPolicyForO365 did not resolve in this session. The ORCA/MDO policy collection would silently degrade and every ORCA test would fail with a blank result. Check the service principal''s Exchange Online app permissions and directory role assignment.'
-            Write-MsalDiagnostic
-            exit 1
-        }
-
-        # 3. Resolving but returning nothing is unusual but not necessarily fatal.
-        try {
-            $atpPolicy = Get-AtpPolicyForO365 -ErrorAction Stop
-            if ($null -eq $atpPolicy) {
-                Write-Host '::warning title=EXO-ATP-POLICY-EMPTY::Get-AtpPolicyForO365 resolved but returned no policy. MDO-dependent tests may report incomplete data.'
-            } else {
-                Write-Host '✔️ MDO session check passed (Get-AtpPolicyForO365 returned data).'
-            }
-        } catch {
-            Write-Host "::warning title=EXO-ATP-POLICY-ERROR::Get-AtpPolicyForO365 resolved but threw: $($_.Exception.Message)"
-        }
-    } else {
+    # Exchange Online was installed, imported and connected in BEGIN, before Maester
+    # (and therefore Graph.Authentication) loaded any assemblies. See the comment there.
+    if (-not $IncludeExchange) {
         Write-Host '📃 Exchange Online tests will be skipped.'
     }
 
