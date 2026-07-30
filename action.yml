@@ -22,6 +22,10 @@ inputs:
     description: "Include Exchange Online tests in the test run."
     required: false
     default: "false"
+  exchange_module_version:
+    description: "The version of the ExchangeOnlineManagement module to install, passed to Install-Module -RequiredVersion. Empty (default) installs the latest version from the PowerShell Gallery."
+    required: false
+    default: ""
   include_teams:
     description: "Include Teams tests in the test run."
     required: false
@@ -160,6 +164,7 @@ runs:
           -MaesterVersion '${{ inputs.maester_version }}' `
           -IncludePublicTests('${{ inputs.include_public_tests }}' -eq 'true') `
           -IncludeExchange ('${{ inputs.include_exchange }}' -eq 'true') `
+          -ExchangeModuleVersion '${{ inputs.exchange_module_version }}' `
           -IncludeTeams ('${{ inputs.include_teams }}' -eq 'true') `
           -IncludeLongRunning ('${{ inputs.include_longrunning_tests }}' -eq 'true') `
           -IncludePreview ('${{ inputs.include_preview_tests }}' -eq 'true') `
