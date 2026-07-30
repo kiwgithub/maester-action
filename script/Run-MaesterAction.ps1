@@ -253,6 +253,30 @@ BEGIN {
         }
     }
 
+    # Embed the ORCA classes into the root module before importing. Maester 2.2.0
+    # defines them in OrcaClasses.ps1 loaded via the manifest's ScriptsToProcess; once
+    # Connect-ExchangeOnline's implicit-remoting session module is imported, name-based
+    # lookup of those classes fails from every session state (module, script, global)
+    # and all 67 ORCA tests fail blank with "Cannot find type [PolicyInfo]". Classes
+    # compiled into the same file as the functions that reference them resolve through
+    # the compile-time type table instead, which is immune to that fault.
+    $preImportModule = Get-Module -Name 'Maester' -ListAvailable | Sort-Object -Property Version -Descending | Select-Object -First 1
+    $orcaClassesFile = Join-Path $preImportModule.ModuleBase 'OrcaClasses.ps1'
+    if (Test-Path $orcaClassesFile) {
+        $rootPsm1 = Join-Path $preImportModule.ModuleBase 'Maester.psm1'
+        if (-not (Select-String -Path $rootPsm1 -Pattern 'ORCA classes embedded by maester-action' -Quiet)) {
+            # Strip the analyzer attributes and the bare param() so the appended block
+            # stays valid mid-file; class definitions are position-independent.
+            $orcaClassLines = Get-Content $orcaClassesFile | Where-Object {
+                $_ -notmatch '^\[Diagnostics\.CodeAnalysis' -and $_.Trim() -ne 'param()'
+            }
+            Add-Content -Path $rootPsm1 -Value ("`n# ORCA classes embedded by maester-action (ScriptsToProcess classes are not resolvable after Connect-ExchangeOnline)`n" + ($orcaClassLines -join "`n"))
+            $parseErrors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile($rootPsm1, [ref]$null, [ref]$parseErrors) | Out-Null
+            Write-Host "📃 Embedded OrcaClasses.ps1 into Maester.psm1 (parse errors: $($parseErrors.Count))"
+        }
+    }
+
     # Get installed version of Maester
     Import-Module Maester -Force -ErrorAction SilentlyContinue
     $installedModule = Get-Module -Name 'Maester' -ListAvailable | Sort-Object -Property Version -Descending | Select-Object -First 1
@@ -271,36 +295,14 @@ BEGIN {
         $orcaTypeResolves = & (Get-Module Maester) {
             try { $null = New-Object -TypeName PolicyInfo -Property @{}; $true } catch { $false }
         }
-        if (-not $orcaTypeResolves) {
-            # Diagnostics: did ScriptsToProcess define the classes anywhere at all?
-            $dynAssemblies = ([System.AppDomain]::CurrentDomain.GetAssemblies() | Where-Object { $_.IsDynamic } | Where-Object {
-                try { ($_.GetTypes() | Where-Object Name -eq 'PolicyInfo' | Measure-Object).Count -gt 0 } catch { $false }
-            } | Measure-Object).Count
-            Write-Host "❔ ORCA class types did not resolve after Import-Module Maester; dynamic assemblies containing PolicyInfo: $dynAssemblies"
-
-            # Heal 1: define the classes inside Maester's own session state - the scope
-            # where Get-PolicyStateInt executes New-Object and resolves the type name.
-            # (Dot-sourcing at script scope was tried in v1.2.0-kiwanis.5 and does not
-            # heal; the EXO implicit-remoting session module created by
-            # Connect-ExchangeOnline breaks cross-scope class lookup.)
-            & (Get-Module Maester) { . $args[0] } $orcaClassesFile
-            $orcaTypeResolves = & (Get-Module Maester) {
-                try { $null = New-Object -TypeName PolicyInfo -Property @{}; $true } catch { $false }
-            }
-            Write-Host "   heal 1 (dot-source into Maester module scope): resolved=$orcaTypeResolves"
-        }
-        if (-not $orcaTypeResolves) {
-            # Heal 2: define the classes in the global session state.
-            $null = $ExecutionContext.InvokeCommand.InvokeScript($false, [scriptblock]::Create((Get-Content -Raw $orcaClassesFile)), $null)
-            $orcaTypeResolves = & (Get-Module Maester) {
-                try { $null = New-Object -TypeName PolicyInfo -Property @{}; $true } catch { $false }
-            }
-            Write-Host "   heal 2 (define in global session state): resolved=$orcaTypeResolves"
-        }
         if ($orcaTypeResolves) {
             Write-Host '✔️ ORCA class preflight passed (PolicyInfo resolves from module scope).'
         } else {
-            Write-Host "::error title=ORCA-CLASSES-UNRESOLVED::PowerShell class types from OrcaClasses.ps1 (PolicyInfo) do not resolve from Maester module scope, even after re-sourcing $orcaClassesFile. Every ORCA test would fail with a blank result. PSVersion=$($PSVersionTable.PSVersion) Maester=$($installedVersion)"
+            # Session-state heals (script-scope, module-scope, global-scope class
+            # definition) were all tried in v1.2.0-kiwanis.5/6 and do not work once the
+            # EXO implicit-remoting module is loaded; embedding before import is the
+            # only known fix. If this still fires, that embed failed - investigate.
+            Write-Host "::error title=ORCA-CLASSES-UNRESOLVED::PowerShell class types (PolicyInfo) do not resolve from Maester module scope even with OrcaClasses.ps1 embedded into Maester.psm1. Every ORCA test would fail with a blank result. PSVersion=$($PSVersionTable.PSVersion) Maester=$($installedVersion)"
             exit 1
         }
     }
