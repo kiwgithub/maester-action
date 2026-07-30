@@ -51,6 +51,10 @@ inputs:
     description: "The version of Maester PowerShell to use. latest (default), preview, or a specific version number."
     required: false
     default: "latest"
+  pester_version:
+    description: "The version of the Pester module to use, passed to Install-Module -RequiredVersion and imported before Maester. Empty (default) uses whatever version dependency resolution installs (the latest)."
+    required: false
+    default: ""
 
   pester_verbosity:
     description: "Pester verbosity level. Options: 'None', 'Normal', 'Detailed', 'Diagnostic'"
@@ -162,6 +166,7 @@ runs:
           -ClientId '${{ inputs.client_id }}' `
           -Path '${{ github.workspace }}' `
           -MaesterVersion '${{ inputs.maester_version }}' `
+          -PesterVersion '${{ inputs.pester_version }}' `
           -IncludePublicTests('${{ inputs.include_public_tests }}' -eq 'true') `
           -IncludeExchange ('${{ inputs.include_exchange }}' -eq 'true') `
           -ExchangeModuleVersion '${{ inputs.exchange_module_version }}' `

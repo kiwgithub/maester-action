@@ -48,6 +48,9 @@
     [Parameter(Mandatory = $false, HelpMessage = 'Maester version to install, options: latest, preview, or specific version')]
     [string]$MaesterVersion = '',
 
+    [Parameter(Mandatory = $false, HelpMessage = 'Pester module version to install and import before Maester (Install-Module -RequiredVersion). Empty uses the latest.')]
+    [string]$PesterVersion = '',
+
     [Parameter(Mandatory = $false, HelpMessage = 'Disable telemetry')]
     [bool]$DisableTelemetry = $false,
 
@@ -75,13 +78,20 @@ BEGIN {
     # MSAL assembly actually loaded into this session.
     function Write-MsalDiagnostic {
         Write-Host '🔎 Module and MSAL assembly diagnostics'
-        foreach ($moduleName in 'Maester', 'Microsoft.Graph.Authentication', 'ExchangeOnlineManagement') {
-            $module = Get-Module -Name $moduleName -ListAvailable | Sort-Object -Property Version -Descending | Select-Object -First 1
+        foreach ($moduleName in 'Maester', 'Microsoft.Graph.Authentication', 'ExchangeOnlineManagement', 'Pester') {
+            # Prefer the imported module (what the run actually binds to) over the
+            # newest on disk; multiple versions can be installed side by side.
+            $module = Get-Module -Name $moduleName | Sort-Object -Property Version -Descending | Select-Object -First 1
+            $importState = 'imported'
+            if ($null -eq $module) {
+                $module = Get-Module -Name $moduleName -ListAvailable | Sort-Object -Property Version -Descending | Select-Object -First 1
+                $importState = 'installed, not imported'
+            }
             if ($null -eq $module) {
                 Write-Host "   $($moduleName): not installed"
                 continue
             }
-            Write-Host "   $($moduleName): $($module.Version)"
+            Write-Host "   $($moduleName): $($module.Version) ($importState)"
             Get-ChildItem -Path $module.ModuleBase -Filter 'Microsoft.Identity.Client.dll' -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
                 $dllVersion = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($_.FullName).FileVersion
                 Write-Host "     packaged Microsoft.Identity.Client.dll: $dllVersion ($($_.FullName))"
@@ -222,6 +232,23 @@ BEGIN {
             Write-Error "❌ Failed to install Maester version $MaesterVersion. Please check the version number."
             Write-Error $_.Exception.Message
             Write-Host "::error ::Failed to install Maester version $MaesterVersion. Please check the version number."
+            exit 1
+        }
+    }
+
+    # If requested, pin Pester and import it before Maester so the test run binds to
+    # this version instead of the newest installed (Install-Module Maester pulls the
+    # latest Pester in as a dependency). Pester 6.0 broke Maester's ORCA checks:
+    # PowerShell class types like [PolicyInfo] fail to resolve under its new script
+    # scoping, which fails every ORCA test with a blank result. Maester's manifest
+    # accepts any Pester version (0.0.0), so an already-imported pin satisfies it.
+    if (-not [string]::IsNullOrWhiteSpace($PesterVersion)) {
+        try {
+            Install-Module Pester -Scope CurrentUser -RequiredVersion $PesterVersion -Force -ErrorAction Stop
+            Import-Module Pester -RequiredVersion $PesterVersion -ErrorAction Stop
+            Write-Host "📃 Pester pinned to $PesterVersion"
+        } catch {
+            Write-Host "::error title=PESTER-PIN-FAILED::Failed to install or import Pester $PesterVersion. $($_.Exception.Message)"
             exit 1
         }
     }
