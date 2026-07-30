@@ -272,11 +272,30 @@ BEGIN {
             try { $null = New-Object -TypeName PolicyInfo -Property @{}; $true } catch { $false }
         }
         if (-not $orcaTypeResolves) {
-            Write-Host '❔ ORCA class types did not resolve after Import-Module Maester; re-sourcing OrcaClasses.ps1'
-            . $orcaClassesFile
+            # Diagnostics: did ScriptsToProcess define the classes anywhere at all?
+            $dynAssemblies = ([System.AppDomain]::CurrentDomain.GetAssemblies() | Where-Object { $_.IsDynamic } | Where-Object {
+                try { ($_.GetTypes() | Where-Object Name -eq 'PolicyInfo' | Measure-Object).Count -gt 0 } catch { $false }
+            } | Measure-Object).Count
+            Write-Host "❔ ORCA class types did not resolve after Import-Module Maester; dynamic assemblies containing PolicyInfo: $dynAssemblies"
+
+            # Heal 1: define the classes inside Maester's own session state - the scope
+            # where Get-PolicyStateInt executes New-Object and resolves the type name.
+            # (Dot-sourcing at script scope was tried in v1.2.0-kiwanis.5 and does not
+            # heal; the EXO implicit-remoting session module created by
+            # Connect-ExchangeOnline breaks cross-scope class lookup.)
+            & (Get-Module Maester) { . $args[0] } $orcaClassesFile
             $orcaTypeResolves = & (Get-Module Maester) {
                 try { $null = New-Object -TypeName PolicyInfo -Property @{}; $true } catch { $false }
             }
+            Write-Host "   heal 1 (dot-source into Maester module scope): resolved=$orcaTypeResolves"
+        }
+        if (-not $orcaTypeResolves) {
+            # Heal 2: define the classes in the global session state.
+            $null = $ExecutionContext.InvokeCommand.InvokeScript($false, [scriptblock]::Create((Get-Content -Raw $orcaClassesFile)), $null)
+            $orcaTypeResolves = & (Get-Module Maester) {
+                try { $null = New-Object -TypeName PolicyInfo -Property @{}; $true } catch { $false }
+            }
+            Write-Host "   heal 2 (define in global session state): resolved=$orcaTypeResolves"
         }
         if ($orcaTypeResolves) {
             Write-Host '✔️ ORCA class preflight passed (PolicyInfo resolves from module scope).'
