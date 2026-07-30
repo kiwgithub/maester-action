@@ -259,6 +259,33 @@ BEGIN {
     $installedVersion = $installedModule | Select-Object -ExpandProperty Version
     Write-Host "📃 Installed Maester version: $installedVersion"
 
+    # Preflight: Maester's ORCA checks construct PowerShell classes (PolicyInfo etc.)
+    # defined in OrcaClasses.ps1, loaded via the manifest's ScriptsToProcess. If those
+    # types don't resolve from module scope, every ORCA test fails with a blank result
+    # ("Cannot find type [PolicyInfo]") deep inside the test run. Verify now, attempt
+    # to self-heal by re-sourcing the class file, and fail fast with a named error
+    # otherwise. Skipped when the module layout has no OrcaClasses.ps1 (older/newer
+    # Maester builds embed the classes elsewhere and don't exhibit the fault).
+    $orcaClassesFile = Join-Path $installedModule.ModuleBase 'OrcaClasses.ps1'
+    if (Test-Path $orcaClassesFile) {
+        $orcaTypeResolves = & (Get-Module Maester) {
+            try { $null = New-Object -TypeName PolicyInfo -Property @{}; $true } catch { $false }
+        }
+        if (-not $orcaTypeResolves) {
+            Write-Host '❔ ORCA class types did not resolve after Import-Module Maester; re-sourcing OrcaClasses.ps1'
+            . $orcaClassesFile
+            $orcaTypeResolves = & (Get-Module Maester) {
+                try { $null = New-Object -TypeName PolicyInfo -Property @{}; $true } catch { $false }
+            }
+        }
+        if ($orcaTypeResolves) {
+            Write-Host '✔️ ORCA class preflight passed (PolicyInfo resolves from module scope).'
+        } else {
+            Write-Host "::error title=ORCA-CLASSES-UNRESOLVED::PowerShell class types from OrcaClasses.ps1 (PolicyInfo) do not resolve from Maester module scope, even after re-sourcing $orcaClassesFile. Every ORCA test would fail with a blank result. PSVersion=$($PSVersionTable.PSVersion) Maester=$($installedVersion)"
+            exit 1
+        }
+    }
+
     # If specified, install/update public-tests to the version in the current module
     if ($IncludePublicTests -eq $true) {
         $publicTestsPath = Join-Path -Path $Path -ChildPath 'public-tests'
